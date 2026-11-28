@@ -2132,14 +2132,41 @@ static void clear_pages(void)
  * game runs ~0.8% slow with every frame shown: the user chose the second. The
  * GL window paces by itself - its swap waits for a free buffer whatever the
  * swap interval - and fbdev does once present waits rather than steals. */
+/* Read at most every 2 s: callers ask every frame, and a wake can reset it. */
+static double portrait_hz(void)
+{
+	static double hz = 57.73;
+	static struct timespec last;
+	struct timespec now;
+	volatile uint32_t *t;
+	int fd;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (last.tv_sec && now.tv_sec - last.tv_sec < 2) return hz;
+	last = now;
+	fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
+	if (fd < 0) return hz;
+	t = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, 0x06511000);
+	close(fd);
+	if (t == MAP_FAILED) return hz;
+	{
+		uint32_t ht = (t[0x4c / 4] >> 16) + 1, vt = (t[0x50 / 4] >> 16) / 2;
+		if (ht > 480 && vt > 640 && ht < 2048 && vt < 2048)
+			hz = 24000000.0 / ((double)ht * vt);
+	}
+	munmap((void *)t, 0x1000);
+	return hz;
+}
+
 double diatom_port_refresh_hz(void)
 {
 	/* Measured on the RG SP: the flip thread's pans, 59.57-59.67 per second
 	 * over 600-pan windows. fb0's own timings say 59.156 and disp2's status
 	 * 60.2; neither is what the panel does. Rate control covers the rest.
-	 * The RG28XX's portrait panel: 57.75 by disp's vsync interrupts over 20 s
-	 * (the same count gives the SP 59.55; its status line says ~58.2). */
-	if (g_vinfo.yres > g_vinfo.xres) return 57.75;
+	 * The RG28XX's portrait panel: what TCON LCD0 is set to, at its exact
+	 * 24 MHz - 57.73 Hz on the vendor timing (57.75 by disp's vsync count),
+	 * 59.99 once the launcher or BaseOS sets 60 Hz (TortOS plorpos-7ny.44.11). */
+	if (g_vinfo.yres > g_vinfo.xres) return portrait_hz();
 	return 59.57;
 }
 
