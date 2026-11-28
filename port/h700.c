@@ -2136,7 +2136,10 @@ double diatom_port_refresh_hz(void)
 {
 	/* Measured on the RG SP: the flip thread's pans, 59.57-59.67 per second
 	 * over 600-pan windows. fb0's own timings say 59.156 and disp2's status
-	 * 60.2; neither is what the panel does. Rate control covers the rest. */
+	 * 60.2; neither is what the panel does. Rate control covers the rest.
+	 * The RG28XX's portrait panel: 57.75 by disp's vsync interrupts over 20 s
+	 * (the same count gives the SP 59.55; its status line says ~58.2). */
+	if (g_vinfo.yres > g_vinfo.xres) return 57.75;
 	return 59.57;
 }
 
