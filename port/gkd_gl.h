@@ -30,6 +30,9 @@ bool gkdgl_init(void);
  * context SDL did not make (shaderbench pbuffer, plorpos-reo.4). */
 bool gkdgl_init_with(void *(*getproc)(const char *name));
 void gkdgl_shutdown(void);
+/* Draw onto a panel turned a quarter counter-clockwise; sizes and rects stay
+ * the picture's (port/h700.c's RG28XX). */
+void gkdgl_set_rot90(bool on);
 
 /* Compiles the whole chain or changes nothing; `err` says which file and why.
  * n == 0 is None. `final_linear` is how the last copy scales, when there is

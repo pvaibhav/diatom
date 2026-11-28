@@ -149,6 +149,15 @@ static void joy_codes_init(SDL_Joystick *j)
 static int                       g_fb_fd = -1;
 static uint8_t                  *g_fb;
 static size_t                    g_fb_size;
+/* The picture's own geometry. A portrait panel shown landscape (the RG28XX's
+ * 480x640, TortOS plorpos-7ny.44; launch_frontend.sh sets SDL_PANEL_CCW=90)
+ * is drawn as a 640x480 shadow page and turned onto its fb page as that page
+ * is handed to the flip thread (rot_commit): logical (x, y) is panel pixel
+ * (y, yres - 1 - x). Unturned, these are fb0's own and page_base is fb0. */
+static int                       g_lw, g_lh;
+static size_t                    g_lstride;
+static bool                      g_rot;
+static uint8_t                  *g_shadow;
 static struct fb_var_screeninfo  g_vinfo;
 static struct fb_fix_screeninfo  g_finfo;
 static int                       g_pages;      /* usable pages, up to FB_PAGES */
@@ -533,7 +542,7 @@ static void draw_gain_bar(uint8_t *base)
 	const unsigned ro = g_vinfo.red.offset, go = g_vinfo.green.offset;
 	const unsigned bo = g_vinfo.blue.offset;
 	const int pad = 3, bar = 6;
-	const int W = (int)g_vinfo.xres;
+	const int W = g_lw;
 	/* The launcher's two, so the bar means the same thing on the shelf and in
 	 * a game: UI_OSD_VOLUME and UI_OSD_BRIGHT in TortOS's src/ui.h. This was
 	 * one hardcoded off-white for both, which made the in-game bar the only
@@ -546,7 +555,7 @@ static void draw_gain_bar(uint8_t *base)
 	int y, x;
 
 	for (y = 0; y < pad * 2 + bar; y++) {
-		uint32_t *row = (uint32_t *)(base + (size_t)y * g_finfo.line_length);
+		uint32_t *row = (uint32_t *)(base + (size_t)y * g_lstride);
 		for (x = 0; x < W; x++) {
 			uint32_t p = row[x];
 			if (y < pad || y >= pad + bar) {
@@ -572,13 +581,13 @@ static void draw_gain_bar(uint8_t *base)
 static void clear_gain_bar(uint8_t *base, diatom_rect dst)
 {
 	const int pad = 3, bar = 6, band = pad * 2 + bar;
-	const int W = (int)g_vinfo.xres;
+	const int W = g_lw;
 	int x0 = dst.x > 0 ? dst.x : 0;
 	int x1 = dst.x + dst.w < W ? dst.x + dst.w : W;
 	int y, x;
 
 	for (y = 0; y < band; y++) {
-		uint32_t *row = (uint32_t *)(base + (size_t)y * g_finfo.line_length);
+		uint32_t *row = (uint32_t *)(base + (size_t)y * g_lstride);
 		bool covered = y >= dst.y && y < dst.y + dst.h;
 
 		for (x = 0; x < W; x++) {
@@ -603,7 +612,7 @@ static bool      g_ov_live;          /* drawn this frame: decided once, in prese
 
 static bool g_gl_ov_dirty;           /* a new notice the GL path has not uploaded */
 
-static int ov_x0(void) { return ((int)g_vinfo.xres - g_ov_w) / 2; }
+static int ov_x0(void) { return (g_lw - g_ov_w) / 2; }
 /* Shaders (plorpos-reo.4). None is today's fbdev path, untouched. A chain
  * draws through an EGL window instead - gkd_gl, as on the GKD - which exists
  * only while a chain is set.
@@ -656,7 +665,7 @@ bool diatom_port_shader_set(const diatom_shader_pass *p, int n, bool final_linea
 	return true;
 }
 
-static int ov_y0(void) { return (int)g_vinfo.yres - g_ov_h - (int)g_vinfo.yres / 24; }
+static int ov_y0(void) { return g_lh - g_ov_h - g_lh / 24; }
 
 void diatom_port_overlay(const uint8_t *bgra, int w, int h, unsigned ms)
 {
@@ -667,7 +676,7 @@ void diatom_port_overlay(const uint8_t *bgra, int w, int h, unsigned ms)
 	}
 	/* Refused, not clipped. Half a notice off the edge of the panel looks
 	 * deliberate and is not. */
-	if (w > (int)g_vinfo.xres || h > (int)g_vinfo.yres) {
+	if (w > g_lw || h > g_lh) {
 		diatom_port_log(DIATOM_LOG_WARN, "overlay larger than the panel; ignored");
 		return;
 	}
@@ -699,7 +708,7 @@ static void draw_overlay(uint8_t *base)
 	if (!g_ov || y0 < 0 || x0 < 0) return;
 
 	for (y = 0; y < g_ov_h; y++) {
-		uint32_t *row = (uint32_t *)(base + (size_t)(y0 + y) * g_finfo.line_length);
+		uint32_t *row = (uint32_t *)(base + (size_t)(y0 + y) * g_lstride);
 		const uint8_t *src = g_ov + (size_t)y * (size_t)g_ov_w * 4;
 		const uint32_t *under = g_ov_under ? g_ov_under + (size_t)y * (size_t)g_ov_w
 		                                   : NULL;
@@ -744,7 +753,7 @@ static void clear_overlay(uint8_t *base, diatom_rect r, diatom_rect dst)
 	int y, x;
 
 	for (y = r.y; y < r.y + r.h; y++) {
-		uint32_t *row = (uint32_t *)(base + (size_t)y * g_finfo.line_length);
+		uint32_t *row = (uint32_t *)(base + (size_t)y * g_lstride);
 		bool covered = y >= dst.y && y < dst.y + dst.h;
 
 		for (x = r.x; x < r.x + r.w; x++) {
@@ -793,9 +802,39 @@ static int flip_drain(void)
 	return front;
 }
 
+/* Where a page is drawn: its shadow when turned, else fb0 itself. */
 static uint8_t *page_base(int page)
 {
+	if (g_rot) return g_shadow + (size_t)page * (size_t)g_lh * g_lstride;
 	return g_fb + (size_t)page * g_vinfo.yres * g_finfo.line_length;
+}
+
+/* The page as fb0 scans it out. */
+static uint8_t *fb_page(int page)
+{
+	return g_fb + (size_t)page * g_vinfo.yres * g_finfo.line_length;
+}
+
+/* The shadow page turned onto its fb page, in 16x16 tiles so both sides stay
+ * in cache: logical (x, y) is panel (y, yres - 1 - x). */
+static void rot_commit(int page)
+{
+	const uint8_t *src = page_base(page);
+	uint8_t *dst = fb_page(page);
+	const size_t ll = g_finfo.line_length;
+	int bx, by, x, y;
+
+	if (!g_rot) return;
+	for (by = 0; by < g_lh; by += 16)
+		for (bx = 0; bx < g_lw; bx += 16) {
+			int ye = by + 16 < g_lh ? by + 16 : g_lh;
+			int xe = bx + 16 < g_lw ? bx + 16 : g_lw;
+			for (x = bx; x < xe; x++) {
+				uint32_t *d = (uint32_t *)(dst + (size_t)(g_lw - 1 - x) * ll);
+				for (y = by; y < ye; y++)
+					d[y] = ((const uint32_t *)(src + (size_t)y * g_lstride))[x];
+			}
+		}
 }
 
 static void clear_pages(void);
@@ -918,7 +957,8 @@ static void gl_te_mark(void)
 	if (g_te_mark <= 0 || !g_te_prog) return;
 	g_te_mark--;
 	g_glBindFramebuffer(0x8D40, 0);         /* GL_FRAMEBUFFER */
-	g_glViewport(0, 0, g_gl_w, g_gl_h);
+	if (g_rot) g_glViewport(0, 0, g_gl_h, g_gl_w);   /* the whole panel */
+	else       g_glViewport(0, 0, g_gl_w, g_gl_h);
 	g_glUseProgram(g_te_prog);
 	g_glDrawArrays(0x0005, 0, 4);           /* GL_TRIANGLE_STRIP */
 }
@@ -1008,6 +1048,9 @@ static bool gl_up(void)
 	 * its own clock, as the flip thread lets it. No tearing measured. */
 	SDL_GL_SetSwapInterval(0);
 	SDL_GL_GetDrawableSize(g_win, &g_gl_w, &g_gl_h);
+	/* Turned (g_rot): every gkdgl call takes the picture's size. */
+	if (g_rot) { int t = g_gl_w; g_gl_w = g_gl_h; g_gl_h = t; }
+	gkdgl_set_rot90(g_rot);
 	g_gl_ov_dirty = true;
 	g_te_prog = gl_te_program();
 	if (!g_te_prog) diatom_port_log(DIATOM_LOG_WARN, "shader: no TE mark program");
@@ -1180,14 +1223,20 @@ void diatom_port_present_stop(diatom_park park_mode)
 		/* Opaque black, never a memset to zero: a zero alpha byte makes the
 		 * pixel invisible on this panel rather than black, which is the trap
 		 * documented at g_opaque and cost a day in 2026-08-24. */
-		uint32_t *q = (uint32_t *)page_base(park);
+		uint32_t *q = (uint32_t *)fb_page(park);
 		size_t n = (size_t)g_vinfo.yres * g_finfo.line_length / sizeof *q, i;
 
 		for (i = 0; i < n; i++) q[i] = g_opaque;
+		if (g_rot) {
+			q = (uint32_t *)page_base(park);
+			n = (size_t)g_lh * g_lstride / sizeof *q;
+			for (i = 0; i < n; i++) q[i] = g_opaque;
+		}
 	} else {
 		if (front == park) return;
-		memcpy(page_base(park), page_base(front),
+		memcpy(fb_page(park), fb_page(front),
 		       (size_t)g_vinfo.yres * g_finfo.line_length);
+		if (g_rot) memcpy(page_base(park), page_base(front), (size_t)g_lh * g_lstride);
 	}
 
 	v = g_vinfo;
@@ -1631,6 +1680,27 @@ bool diatom_port_init(diatom_port_caps *out)
 	g_fb = mmap(NULL, g_fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, g_fb_fd, 0);
 	if (g_fb == MAP_FAILED) { perror("mmap fb0"); g_fb = NULL; return false; }
 
+	g_lw = (int)g_vinfo.xres;
+	g_lh = (int)g_vinfo.yres;
+	g_lstride = g_finfo.line_length;
+	{
+		const char *ccw = getenv("SDL_PANEL_CCW");
+
+		if (ccw && atoi(ccw) == 90 && g_vinfo.yres > g_vinfo.xres) {
+			g_lw = (int)g_vinfo.yres;
+			g_lh = (int)g_vinfo.xres;
+			g_lstride = (size_t)g_lw * 4;
+			g_shadow = malloc((size_t)g_pages * (size_t)g_lh * g_lstride);
+			g_rot = g_shadow != NULL;
+			if (!g_rot) {
+				g_lw = (int)g_vinfo.xres;
+				g_lh = (int)g_vinfo.yres;
+				g_lstride = g_finfo.line_length;
+				diatom_port_log(DIATOM_LOG_WARN, "fb0: no memory for the turned pages");
+			}
+		}
+	}
+
 	if (g_vinfo.transp.length > 0)
 		g_opaque = ((1u << g_vinfo.transp.length) - 1) << g_vinfo.transp.offset;
 
@@ -1694,8 +1764,8 @@ bool diatom_port_init(diatom_port_caps *out)
 		diatom_port_log(DIATOM_LOG_INFO, msg);
 	}
 
-	out->surface_w           = (int)g_vinfo.xres;
-	out->surface_h           = (int)g_vinfo.yres;
+	out->surface_w           = g_lw;
+	out->surface_h           = g_lh;
 	/* `have` is untouched when the open failed, so the rate comes from what
 	 * was asked for: the resampler still needs a target to convert into,
 	 * and a zero here would divide. */
@@ -1992,8 +2062,8 @@ static void blit(uint8_t *page, const void *src, int w, int h, size_t pitch,
 
 	y0 = dst.y > 0 ? dst.y : 0;
 	x0 = dst.x > 0 ? dst.x : 0;
-	y1 = dst.y + dst.h < (int)g_vinfo.yres ? dst.y + dst.h : (int)g_vinfo.yres;
-	x1 = dst.x + dst.w < (int)g_vinfo.xres ? dst.x + dst.w : (int)g_vinfo.xres;
+	y1 = dst.y + dst.h < g_lh ? dst.y + dst.h : g_lh;
+	x1 = dst.x + dst.w < g_lw ? dst.x + dst.w : g_lw;
 	if (x1 <= x0 || y1 <= y0) return;
 
 	/* The cache is per-frame: the source buffer is rewritten every time. */
@@ -2002,7 +2072,7 @@ static void blit(uint8_t *page, const void *src, int w, int h, size_t pitch,
 	/* Under a notice, keep what is drawn: see g_ov_under. Black where the
 	 * picture does not reach, as the page is there. */
 	under = g_ov_live && g_ov_under && g_ov && ov_x0() >= 0 && ov_y0() >= 0 &&
-	        (int)g_vinfo.xres <= UNDER_ROW_MAX;
+	        g_lw <= UNDER_ROW_MAX;
 	if (under) {
 		size_t i, n = (size_t)g_ov_w * (size_t)g_ov_h;
 
@@ -2013,7 +2083,7 @@ static void blit(uint8_t *page, const void *src, int w, int h, size_t pitch,
 
 	for (y = y0; y < y1; y++) {
 		diatom_tap ty = g_rowmap[y - dst.y];
-		uint32_t *row = (uint32_t *)(page + (size_t)y * g_finfo.line_length);
+		uint32_t *row = (uint32_t *)(page + (size_t)y * g_lstride);
 		bool band = under && y >= uy0 && y < uy0 + g_ov_h;
 		uint32_t *out = band ? g_under_row : row;
 		const uint32_t *c0 = cache_row(src, pitch, fmt, ty.idx, w);
@@ -2049,6 +2119,11 @@ static void clear_pages(void)
 	uint32_t *p = (uint32_t *)g_fb;
 	size_t n = g_fb_size / sizeof *p, i;
 	for (i = 0; i < n; i++) p[i] = g_opaque;
+	if (g_rot) {
+		p = (uint32_t *)g_shadow;
+		n = (size_t)g_pages * (size_t)g_lh * g_lstride / sizeof *p;
+		for (i = 0; i < n; i++) p[i] = g_opaque;
+	}
 }
 
 /* The SP's panel scans out at ~59.6 Hz (596 vsync interrupts in 10.0 s), below
@@ -2167,6 +2242,7 @@ void diatom_port_present(const void *src, int w, int h, size_t pitch,
 			g_osd_painted[g_front] = false;
 		}
 		overlay_page(page_base(g_front), g_front, dst);
+		rot_commit(g_front);
 		return;
 	}
 
@@ -2211,7 +2287,7 @@ void diatom_port_present(const void *src, int w, int h, size_t pitch,
 
 	if (g_page_stale[page]) {
 		uint32_t *q = (uint32_t *)page_base(page);
-		size_t n = (size_t)g_vinfo.yres * g_finfo.line_length / sizeof *q, i;
+		size_t n = (size_t)g_lh * g_lstride / sizeof *q, i;
 
 		for (i = 0; i < n; i++) q[i] = g_opaque;
 		g_osd_painted[page] = false;
@@ -2232,6 +2308,7 @@ void diatom_port_present(const void *src, int w, int h, size_t pitch,
 		g_osd_painted[page] = false;
 	}
 	overlay_page(page_base(page), page, dst);
+	rot_commit(page);
 
 	pthread_mutex_lock(&g_flip_mx);
 	g_presented = true;
@@ -2674,7 +2751,7 @@ bool     diatom_port_should_quit(void) { return g_quit; }
 
 bool diatom_port_grab(uint8_t **rgb, int *w_out, int *h_out)
 {
-	int w = (int)g_vinfo.xres, h = (int)g_vinfo.yres, front, x, y;
+	int w = g_lw, h = g_lh, front, x, y;
 	uint8_t *px, *d;
 
 	if (!g_fb || w <= 0 || h <= 0) return false;
@@ -2714,7 +2791,7 @@ bool diatom_port_grab(uint8_t **rgb, int *w_out, int *h_out)
 	d = px;
 	for (y = 0; y < h; y++) {
 		const uint32_t *s = (const uint32_t *)((const uint8_t *)page_base(front)
-		                                       + (size_t)y * g_finfo.line_length);
+		                                       + (size_t)y * g_lstride);
 		for (x = 0; x < w; x++) {
 			uint32_t v = s[x];
 			*d++ = (uint8_t)(v >> g_vinfo.red.offset);

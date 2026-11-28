@@ -298,6 +298,12 @@ bool gkdgl_init_with(void *(*getproc)(const char *name))
 		 1, -1,  1, 1,
 		-1,  1,  0, 0,
 		 1,  1,  1, 0,
+		/* 8-11 onto a panel turned a quarter counter-clockwise (gkdgl_set_rot90):
+		 * the picture's x runs up the panel, its y left to right. */
+		-1, -1,  0, 0,
+		 1, -1,  0, 1,
+		-1,  1,  1, 0,
+		 1,  1,  1, 1,
 	};
 	char err[512];
 	const char *ext;
@@ -485,13 +491,36 @@ static bool ensure_target(pass *ps, int w, int h)
  * it. Into a texture, v = 0 goes to the bottom of the target (row 0); onto
  * the screen, to the top - the quad says which, not MVPMatrix - so the
  * picture is upright on glass and nothing flips in between. */
+/* A portrait panel shown landscape (diatom port/h700.c, the RG28XX): callers
+ * keep passing the picture's own sizes and rects; only the window's viewport,
+ * scissor, quad and read-back turn. The panel's height is the picture's width,
+ * so a picture rect (x, y, w, h) from the bottom-left is the panel's
+ * (sh - y - h, x, h, w) - sh the picture's height. Off unless set. */
+static bool g_rot90;
+static int  g_rot_sh;
+
+void gkdgl_set_rot90(bool on) { g_rot90 = on; }
+
+static void screen_viewport(int x, int y, int w, int h)
+{
+	if (g_rot90) p_glViewport(g_rot_sh - y - h, x, h, w);
+	else         p_glViewport(x, y, w, h);
+}
+
+static void screen_scissor(int x, int y, int w, int h)
+{
+	if (g_rot90) p_glScissor(g_rot_sh - y - h, x, h, w);
+	else         p_glScissor(x, y, w, h);
+}
+
 static void run(const pass *ps, unsigned in, bool linear,
                 int x, int y, int w, int h, bool to_screen)
 {
 	static const float mvp[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 	int f = linear ? GL_LINEAR : GL_NEAREST;
 
-	p_glViewport(x, y, w, h);
+	if (to_screen) screen_viewport(x, y, w, h);
+	else           p_glViewport(x, y, w, h);
 	p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, to_screen ? GL_FALSE : GL_TRUE);
 	p_glUseProgram(ps->prog);
 	p_glActiveTexture(GL_TEXTURE0);
@@ -521,7 +550,7 @@ static void run(const pass *ps, unsigned in, bool linear,
 		p_glActiveTexture(GL_TEXTURE0);
 		p_glUniform1i(ps->u_origsamp, 1);
 	}
-	p_glDrawArrays(GL_TRIANGLE_STRIP, to_screen ? 4 : 0, 4);
+	p_glDrawArrays(GL_TRIANGLE_STRIP, !to_screen ? 0 : g_rot90 ? 8 : 4, 4);
 }
 
 void gkdgl_draw(int sw, int sh, diatom_rect dst, bool none_linear)
@@ -531,6 +560,7 @@ void gkdgl_draw(int sw, int sh, diatom_rect dst, bool none_linear)
 	unsigned in = g_src;
 	int iw = g_src_w, ih = g_src_h, i;
 
+	g_rot_sh = sh;
 	p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	p_glViewport(0, 0, sw, sh);
 	p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -573,6 +603,7 @@ void gkdgl_draw(int sw, int sh, diatom_rect dst, bool none_linear)
  * the passes are written for one picture. */
 void gkdgl_draw_split(int sw, int sh, diatom_rect top, diatom_rect bot, bool linear)
 {
+	g_rot_sh = sh;
 	p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	p_glViewport(0, 0, sw, sh);
 	p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -595,7 +626,7 @@ void gkdgl_draw_split(int sw, int sh, diatom_rect top, diatom_rect bot, bool lin
 			p_glBlendColor(0, 0, 0, 0.8f);
 			p_glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
 		}
-		p_glScissor(r.x, sh - r.y - r.h, r.w, r.h);
+		screen_scissor(r.x, sh - r.y - r.h, r.w, r.h);
 		run(&g_copy, g_src, linear, r.x, sh - r.y - r.h * (is_top ? 2 : 1), r.w, r.h * 2, true);
 	}
 	if (over) {
@@ -654,6 +685,7 @@ void gkdgl_overlay_set(const uint8_t *bgra, int w, int h)
 void gkdgl_overlay_draw(int sw, int sh, diatom_rect r)
 {
 	if (!g_ov_w) return;
+	g_rot_sh = sh;
 	p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	p_glEnable(GL_BLEND);
 	run(&g_ovp, g_ov_tex, false, r.x, sh - r.y - r.h, r.w, r.h, true);
@@ -667,7 +699,8 @@ void gkdgl_fill(int sw, int sh, diatom_rect r, uint8_t red, uint8_t green,
 	if (r.w <= 0 || r.h <= 0) return;
 	p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	if (alpha < 255) p_glEnable(GL_BLEND);
-	p_glViewport(r.x, sh - r.y - r.h, r.w, r.h);
+	g_rot_sh = sh;
+	screen_viewport(r.x, sh - r.y - r.h, r.w, r.h);
 	p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
 	p_glUseProgram(g_fillp.prog);
 	if (g_fillp.u_mvp >= 0) {
@@ -689,6 +722,21 @@ bool gkdgl_read(int sw, int sh, uint8_t *rgba)
 	while (p_glGetError() != GL_NO_ERROR) { }
 	p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+	if (g_rot90) {
+		/* The panel read whole (sh wide, sw tall), then turned back: picture
+		 * (x, y) from the top is panel GL pixel (y, x). */
+		uint32_t *ph = malloc((size_t)sw * (size_t)sh * 4);
+		int x;
+
+		if (!ph) return false;
+		p_glReadPixels(0, 0, sh, sw, GL_RGBA, GL_UNSIGNED_BYTE, ph);
+		if (p_glGetError() != GL_NO_ERROR) { free(ph); return false; }
+		for (y = 0; y < sh; y++)
+			for (x = 0; x < sw; x++)
+				((uint32_t *)rgba)[(size_t)y * sw + x] = ph[(size_t)x * sh + y];
+		free(ph);
+		return true;
+	}
 	p_glReadPixels(0, 0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 	if (p_glGetError() != GL_NO_ERROR) return false;
 	/* GL reads bottom row first. */
