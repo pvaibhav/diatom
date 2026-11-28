@@ -1048,8 +1048,9 @@ static bool gl_up(void)
 	 * its own clock, as the flip thread lets it. No tearing measured. */
 	SDL_GL_SetSwapInterval(0);
 	SDL_GL_GetDrawableSize(g_win, &g_gl_w, &g_gl_h);
-	/* Turned (g_rot): every gkdgl call takes the picture's size. */
-	if (g_rot) { int t = g_gl_w; g_gl_w = g_gl_h; g_gl_h = t; }
+	/* Turned (g_rot): every gkdgl call takes the picture's size, which our
+	 * SDL's mali driver already makes the window's. */
+	if (g_rot && g_gl_w < g_gl_h) { int t = g_gl_w; g_gl_w = g_gl_h; g_gl_h = t; }
 	gkdgl_set_rot90(g_rot);
 	g_gl_ov_dirty = true;
 	g_te_prog = gl_te_program();
