@@ -10,7 +10,8 @@
  * Triggers: the face buttons and shoulders (L1/R1/L2/R2/A/B/X/Y) on either
  * layer, and the d-pad's and stick's directions with the modifier only
  * (ADR-0039). The Brick Pro's right stick's directions on either layer
- * (ADR-0044). START and the modifier itself stay out. L1/R1/A joined when
+ * (ADR-0044). START with a modifier only (TortOS plorpos-f9jd), so a game
+ * always has it alone; the modifier itself stays out. L1/R1/A joined when
  * plorpos-gkd.22 retired the fixed display chord that used to own them.
  * Display mode and filter were bindable actions here from then until
  * plorpos-gkd.73: the mode is the launcher's menus' job, and the filter's
@@ -58,6 +59,9 @@ static const struct { const char *name; int btn; bool direct; } g_inputs[] = {
 	{ "rsleft", DIATOM_BTN_RSLEFT, true  }, { "rsright", DIATOM_BTN_RSRIGHT, true },
 	{ "fn1",    DIATOM_BTN_FN1,    true  }, { "fn2",    DIATOM_BTN_FN2,    true  },
 	{ "r3",     DIATOM_BTN_R3,     true  },   /* TortOS plorpos-6ei.6 */
+	/* With a modifier only: MENU+START, SELECT+START. Alone it is the game's
+	 * pause, which a direct binding would hide (TortOS plorpos-f9jd). */
+	{ "start",  DIATOM_BTN_START,  false },
 };
 
 static int hk_btn_from_name(const char *s, bool direct)
