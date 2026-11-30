@@ -1115,38 +1115,60 @@ static uint64_t g_lk_last;
  * down and the next frame run 15-25% slower (measured: frames of 13-20 ms against 11). Held at `performance` while
  * locked, put back after. */
 #define GOV_PATH "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
-static char g_gov_saved[32];
+#define GOV_OD "/sys/devices/system/cpu/cpufreq/ondemand/"
+/* Kept as "name" or, for ondemand, "ondemand <sampling_rate> <up_threshold>": a switch resets ondemand's tunables, and
+ * TortOS tunes them once per governor change (plorpos-4ikp), so they go back with it. */
+static char g_gov_saved[64];
+static void gov_write(const char *path, const char *v)
+{
+	FILE *f = fopen(path, "w");
+
+	if (f) { fputs(v, f); fclose(f); }
+}
+static void gov_read(const char *path, char *v, size_t n)
+{
+	FILE *f = fopen(path, "r");
+
+	v[0] = '\0';
+	if (f) { if (!fgets(v, (int)n, f)) v[0] = '\0'; fclose(f); }
+	v[strcspn(v, "\n")] = '\0';
+}
+static void gov_put(const char *saved)
+{
+	char g[64], *sr, *ut = NULL;
+
+	snprintf(g, sizeof g, "%s", saved);
+	if ((sr = strchr(g, ' '))) { *sr++ = '\0'; if ((ut = strchr(sr, ' '))) *ut++ = '\0'; }
+	gov_write(GOV_PATH, g);
+	if (sr && ut) { gov_write(GOV_OD "sampling_rate", sr); gov_write(GOV_OD "up_threshold", ut); }
+}
 /* The governor to give back is also kept in a file (tmpfs), so a presenter that dies while locked (killed, crashed)
  * cannot strand the CPU on `performance`: the next one to start puts it back. */
 #define GOV_KEEP "/tmp/diatom.governor"
 static void gov_recover(void)
 {
-	char g[32] = "";
-	FILE *f = fopen(GOV_KEEP, "r");
+	char g[64];
 
-	if (!f) return;
-	if (fgets(g, sizeof g, f)) g[strcspn(g, "\n")] = '\0';
-	fclose(f);
+	gov_read(GOV_KEEP, g, sizeof g);
 	unlink(GOV_KEEP);
-	if (g[0] && strcmp(g, "performance") && (f = fopen(GOV_PATH, "w"))) { fputs(g, f); fclose(f); }
+	if (g[0] && strcmp(g, "performance")) gov_put(g);
 }
 static void gov_set(bool perf)
 {
-	FILE *f;
-
 	if (perf && !g_gov_saved[0]) {
-		f = fopen(GOV_PATH, "r");
-		if (!f) return;
-		if (!fgets(g_gov_saved, sizeof g_gov_saved, f)) g_gov_saved[0] = '\0';
-		fclose(f);
-		g_gov_saved[strcspn(g_gov_saved, "\n")] = '\0';
+		gov_read(GOV_PATH, g_gov_saved, sizeof g_gov_saved);
 		if (!g_gov_saved[0] || !strcmp(g_gov_saved, "performance")) { g_gov_saved[0] = '\0'; return; }
-		if ((f = fopen(GOV_KEEP, "w"))) { fputs(g_gov_saved, f); fclose(f); }
-		f = fopen(GOV_PATH, "w");
-		if (f) { fputs("performance", f); fclose(f); }
+		if (!strcmp(g_gov_saved, "ondemand")) {
+			char sr[16], ut[16];
+
+			gov_read(GOV_OD "sampling_rate", sr, sizeof sr);
+			gov_read(GOV_OD "up_threshold", ut, sizeof ut);
+			if (sr[0] && ut[0]) snprintf(g_gov_saved, sizeof g_gov_saved, "ondemand %s %s", sr, ut);
+		}
+		gov_write(GOV_KEEP, g_gov_saved);
+		gov_write(GOV_PATH, "performance");
 	} else if (!perf && g_gov_saved[0]) {
-		f = fopen(GOV_PATH, "w");
-		if (f) { fputs(g_gov_saved, f); fclose(f); }
+		gov_put(g_gov_saved);
 		g_gov_saved[0] = '\0';
 		unlink(GOV_KEEP);
 	}
